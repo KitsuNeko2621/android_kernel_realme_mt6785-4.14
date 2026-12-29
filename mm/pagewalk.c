@@ -131,7 +131,7 @@ static int walk_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
 				break;
 			continue;
 		}
-		if (walk->p4d_entry) {
+		if (walk->p4d_entry && walk->vma) {
 			err = walk->p4d_entry(p4d, addr, next, walk);
 			if (err)
 				break;

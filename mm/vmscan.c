@@ -142,6 +142,11 @@ struct scan_control {
 	 */
 	struct mm_walk *walk;
 #endif
+#ifdef CONFIG_LRU_GEN
+	/* dirty file pages deferred vs. file pages taken by MGLRU */
+	unsigned long lru_gen_unqueued_dirty;
+	unsigned long lru_gen_file_taken;
+#endif
 };
 
 #ifdef ARCH_HAS_PREFETCH
@@ -3846,7 +3851,8 @@ static bool should_skip_page(struct page *page, struct scan_control *sc)
 	return false;
 }
 
-static bool sort_page(struct page *page, struct lruvec *lruvec, int tier_to_isolate)
+static bool sort_page(struct page *page, struct lruvec *lruvec,
+		      struct scan_control *sc, int tier_to_isolate)
 {
 	bool success;
 	int gen = page_lru_gen(page);
@@ -3886,6 +3892,10 @@ static bool sort_page(struct page *page, struct lruvec *lruvec, int tier_to_isol
 
 	/* mark this page for reclaim if it's pending writeback */
 	if (PageWriteback(page) || (type && PageDirty(page))) {
+		if (type && PageDirty(page) && !PageWriteback(page)) {
+			sc->lru_gen_unqueued_dirty += hpage_nr_pages(page);
+			sc->lru_gen_file_taken += hpage_nr_pages(page);
+		}
 		page_inc_gen(page, lruvec, true);
 		return true;
 	}
@@ -3954,7 +3964,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc, long *nr_t
 
 			scanned += delta;
 
-			if (sort_page(page, lruvec, tier))
+			if (sort_page(page, lruvec, sc, tier))
 				sorted += delta;
 			else if (should_skip_page(page, sc)) {
 				list_move(&page->lru, &moved);
@@ -3963,6 +3973,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc, long *nr_t
 				isolate_page(page, lruvec);
 				list_add(&page->lru, list);
 				isolated += delta;
+				if (type)
+					sc->lru_gen_file_taken += delta;
 			}
 
 			if (scanned >= *nr_to_scan || isolated >= SWAP_CLUSTER_MAX ||
@@ -4217,6 +4229,9 @@ static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_co
 	long scanned = 0;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
+	sc->lru_gen_unqueued_dirty = 0;
+	sc->lru_gen_file_taken = 0;
+
 	blk_start_plug(&plug);
 
 	while (true) {
@@ -4239,6 +4254,14 @@ static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_co
 
 		cond_resched();
 	}
+
+	/*
+	 * Only unqueued dirty file pages were found in the oldest generation:
+	 * wake the flushers, or reclaim cannot make progress (premature OOM).
+	 */
+	if (sc->lru_gen_unqueued_dirty &&
+	    sc->lru_gen_unqueued_dirty == sc->lru_gen_file_taken)
+		wakeup_flusher_threads(0, WB_REASON_VMSCAN);
 
 	blk_finish_plug(&plug);
 

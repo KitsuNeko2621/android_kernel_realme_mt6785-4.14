@@ -6,6 +6,7 @@
  */
 
 #include <linux/memcontrol.h>
+#include <linux/mm_inline.h>
 #include <linux/writeback.h>
 #include <linux/shmem_fs.h>
 #include <linux/pagemap.h>
@@ -15,7 +16,6 @@
 #include <linux/dax.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
-#include <linux/mm_inline.h>
 
 /*
  *		Double CLOCK lists
@@ -185,7 +185,7 @@ static unsigned int bucket_order __read_mostly;
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 			 bool workingset)
 {
-	eviction >>= bucket_order;
+	eviction &= EVICTION_MASK;
 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
 	eviction = (eviction << 1) | workingset;
@@ -211,77 +211,34 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 
 	*memcgidp = memcgid;
 	*pgdat = NODE_DATA(nid);
-	*evictionp = entry << bucket_order;
+	*evictionp = entry;
 	*workingsetp = workingset;
 }
 
 #ifdef CONFIG_LRU_GEN
 
-#if LRU_GEN_SHIFT + LRU_USAGE_SHIFT >= BITS_PER_LONG - EVICTION_SHIFT
-#error "Please try smaller NODES_SHIFT, NR_LRU_GENS and TIERS_PER_GEN configurations"
-#endif
-
-/*
- * lru_gen shadows use a self-contained layout (token, memcg id, node id)
- * without the workingset bit the classic shadows carry, so they get their
- * own pack/unlock helpers instead of the bucket_order-based pack_shadow().
- */
-static void *lru_gen_pack_shadow(int memcgid, struct pglist_data *pgdat,
-				 unsigned long token)
+static int page_lru_refs(struct page *page)
 {
-	unsigned long entry = (token << MEM_CGROUP_ID_SHIFT) | memcgid;
+	unsigned long flags = READ_ONCE(page->flags);
 
-	entry = (entry << NODES_SHIFT) | pgdat->node_id;
-	entry <<= RADIX_TREE_EXCEPTIONAL_SHIFT;
+	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH >
+		     BITS_PER_LONG - EVICTION_SHIFT);
 
-	return (void *)(entry | RADIX_TREE_EXCEPTIONAL_ENTRY);
+	return flags & BIT(PG_workingset) ?
+		(flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF : 0;
 }
 
-static unsigned long lru_gen_unpack_shadow(void *shadow, int *memcgidp,
-					   struct pglist_data **pgdat)
-{
-	unsigned long entry = (unsigned long)shadow;
-	int memcgid, nid;
-
-	entry >>= RADIX_TREE_EXCEPTIONAL_SHIFT;
-	nid = entry & ((1UL << NODES_SHIFT) - 1);
-	entry >>= NODES_SHIFT;
-	memcgid = entry & ((1UL << MEM_CGROUP_ID_SHIFT) - 1);
-	entry >>= MEM_CGROUP_ID_SHIFT;
-
-	*memcgidp = memcgid;
-	*pgdat = NODE_DATA(nid);
-
-	return entry;
-}
-
-static void page_set_usage(struct page *page, int usage)
-{
-	unsigned long old_flags, new_flags;
-
-	VM_BUG_ON(usage > BIT(LRU_USAGE_WIDTH));
-
-	if (!usage)
-		return;
-
-	do {
-		old_flags = READ_ONCE(page->flags);
-		new_flags = (old_flags & ~LRU_USAGE_MASK) | LRU_TIER_FLAGS |
-			    ((usage - 1UL) << LRU_USAGE_PGOFF);
-	} while (new_flags != old_flags &&
-		 cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
-}
-
-/* Return a token to be stored in the shadow entry of a page being evicted. */
 void *lru_gen_eviction(struct page *page)
 {
 	int hist, tier;
 	unsigned long token;
 	unsigned long min_seq;
 	struct lruvec *lruvec;
-	struct lrugen *lrugen;
+	struct lru_gen_struct *lrugen;
 	int type = page_is_file_cache(page);
-	int usage = page_tier_usage(page);
+	int refs = page_lru_refs(page);
+	int delta = hpage_nr_pages(page);
+	bool workingset = PageWorkingset(page);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
@@ -289,56 +246,64 @@ void *lru_gen_eviction(struct page *page)
 		return NULL;
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	lrugen = &lruvec->evictable;
+	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	token = (min_seq << LRU_USAGE_SHIFT) | usage;
+	token = (min_seq << LRU_REFS_WIDTH) | refs;
 
-	hist = hist_from_seq_or_gen(min_seq);
-	tier = lru_tier_from_usage(usage);
-	atomic_long_add(hpage_nr_pages(page), &lrugen->evicted[hist][type][tier]);
+	hist = lru_hist_from_seq(min_seq);
+	tier = lru_tier_from_refs(refs + workingset);
+	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 
-	return lru_gen_pack_shadow(mem_cgroup_id(memcg), pgdat, token);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset);
 }
 
-/* Account a refaulted page based on the token stored in its shadow entry. */
 void lru_gen_refault(struct page *page, void *shadow)
 {
-	int hist, tier, usage;
+	int hist, tier, refs;
 	int memcg_id;
+	bool workingset;
 	unsigned long token;
 	unsigned long min_seq;
 	struct lruvec *lruvec;
-	struct lrugen *lrugen;
-	struct pglist_data *pgdat;
+	struct lru_gen_struct *lrugen;
 	struct mem_cgroup *memcg;
+	struct pglist_data *pgdat;
 	int type = page_is_file_cache(page);
+	int delta = hpage_nr_pages(page);
 
-	token = lru_gen_unpack_shadow(shadow, &memcg_id, &pgdat);
+	unpack_shadow(shadow, &memcg_id, &pgdat, &token, &workingset);
+
+	refs = token & (BIT(LRU_REFS_WIDTH) - 1);
+
 	if (page_pgdat(page) != pgdat)
 		return;
 
 	rcu_read_lock();
-	memcg = mem_cgroup_from_id(memcg_id);
+	memcg = page_memcg_rcu(page);
 	if (!mem_cgroup_disabled() && !memcg)
 		goto unlock;
-
-	usage = token & (BIT(LRU_USAGE_SHIFT) - 1);
-	token >>= LRU_USAGE_SHIFT;
-
-	lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	lrugen = &lruvec->evictable;
-	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	if (token != (min_seq & (EVICTION_MASK >> LRU_USAGE_SHIFT)))
+	if (memcg_id != mem_cgroup_id(memcg))
 		goto unlock;
 
-	page_set_usage(page, usage);
+	token >>= LRU_REFS_WIDTH;
+	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	lrugen = &lruvec->lrugen;
 
-	hist = hist_from_seq_or_gen(min_seq);
-	tier = lru_tier_from_usage(usage);
-	atomic_long_add(hpage_nr_pages(page), &lrugen->refaulted[hist][type][tier]);
-	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
-	if (tier)
-		inc_lruvec_state(lruvec, WORKINGSET_RESTORE);
+	mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
+
+	min_seq = READ_ONCE(lrugen->min_seq[type]);
+	if (token != (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH)))
+		goto unlock;
+
+	hist = lru_hist_from_seq(min_seq);
+	tier = lru_tier_from_refs(refs + workingset);
+	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+
+	if (lru_gen_in_fault() || refs + workingset >= BIT(LRU_REFS_WIDTH) - 1) {
+		set_mask_bits(&page->flags, 0, LRU_REFS_MASK | BIT(PG_workingset));
+		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
+	}
 unlock:
 	rcu_read_unlock();
 }
@@ -371,6 +336,7 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	eviction = atomic_long_inc_return(&lruvec->inactive_age);
+	eviction >>= bucket_order;
 	return pack_shadow(memcgid, pgdat, eviction, PageWorkingset(page));
 }
 
@@ -400,6 +366,7 @@ void workingset_refault(struct page *page, void *shadow)
 	}
 
 	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset);
+	eviction <<= bucket_order;
 
 	rcu_read_lock();
 	/*

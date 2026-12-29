@@ -2786,13 +2786,16 @@ void lru_gen_migrate_mm(struct mm_struct *mm)
 	if (mem_cgroup_disabled())
 		return;
 
+	/* migration can happen before addition */
+	if (!mm->lru_gen.memcg)
+		return;
+
 	rcu_read_lock();
 	memcg = mem_cgroup_from_task(mm->owner);
 	rcu_read_unlock();
 	if (memcg == mm->lru_gen.memcg)
 		return;
 
-	VM_BUG_ON_MM(!mm->lru_gen.memcg, mm);
 	VM_BUG_ON_MM(list_empty(&mm->lru_gen.list), mm);
 
 	lru_gen_del_mm(mm);
@@ -4027,6 +4030,10 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	VM_BUG_ON_PAGE(PageLRU(pvmw->page), pvmw->page);
 
 	if (spin_is_contended(pvmw->ptl))
+		return;
+
+	/* exclude special VMAs containing anon pages from COW */
+	if (pvmw->vma->vm_flags & VM_SPECIAL)
 		return;
 
 	start = max(pvmw->address & PMD_MASK, pvmw->vma->vm_start);

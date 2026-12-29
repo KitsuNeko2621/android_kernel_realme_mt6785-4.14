@@ -4153,6 +4153,9 @@ static bool sort_page(struct lruvec *lruvec, struct page *page,
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
 	int tier = page_lru_tier(page);
+	/* accessed more times than the tiers can track */
+	bool saturated = (READ_ONCE(page->flags) & (LRU_REFS_MASK | LRU_REFS_FLAGS)) ==
+			 (LRU_REFS_MASK | LRU_REFS_FLAGS);
 	int delta = hpage_nr_pages(page);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
@@ -4180,7 +4183,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page,
 		return true;
 	}
 
-	if (tier > tier_idx) {
+	if (tier > tier_idx || saturated) {
 		int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 
 		gen = page_inc_gen(lruvec, page, false);

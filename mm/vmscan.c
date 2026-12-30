@@ -3376,6 +3376,10 @@ restart:
 		if (page_memcg_rcu(page) != memcg)
 			continue;
 
+		/* file VMAs can contain anon pages from COW */
+		if (!page_is_file_cache(page) && !priv->can_swap)
+			continue;
+
 		if (!ptep_test_and_clear_young(walk->vma, addr, pte + i))
 			continue;
 
@@ -3466,6 +3470,9 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long next, struct vm_area
 			goto next;
 
 		if (page_memcg_rcu(page) != memcg)
+			goto next;
+
+		if (!page_is_file_cache(page) && !priv->can_swap)
 			goto next;
 
 		if (!pmdp_test_and_clear_young(vma, addr, pmd + i))
@@ -3608,7 +3615,11 @@ restart:
 
 		walk_pmd_range(&val, addr, next, walk);
 
-		if (priv->batched >= MAX_LRU_BATCH) {
+		/* a racy check to curtail the waiting time */
+		if (wq_has_sleeper(&priv->lruvec->mm_state.wait))
+			return 1;
+
+		if (need_resched() || priv->batched >= MAX_LRU_BATCH) {
 			end = (addr | ~PUD_MASK) + 1;
 			goto done;
 		}
@@ -4078,6 +4089,10 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 			continue;
 
 		if (page_memcg_rcu(page) != memcg)
+			continue;
+
+		walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
+		if (!page_is_file_cache(page) && walk && !walk->can_swap)
 			continue;
 
 		if (!ptep_test_and_clear_young(pvmw->vma, addr, pte + i))

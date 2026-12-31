@@ -22,6 +22,7 @@
 #include <linux/ktime.h>
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/list.h>
 #include <linux/delay.h>
@@ -768,6 +769,116 @@ static struct flashlight_operations mt6360_ops = {
 	mt6360_set_driver
 };
 
+/******************************************************************************
+ * Torch brightness sysfs
+ *****************************************************************************/
+static int mt6360_torch_level_sysfs;
+static DEFINE_MUTEX(mt6360_torch_sysfs_lock);
+
+static int mt6360_torch_enable_sysfs(int level_idx)
+{
+	if (!flashlight_dev_ch1 || !flashlight_dev_ch2) {
+		pr_info("Failed to enable torch: device not ready.\n");
+		return -ENODEV;
+	}
+
+	mt6360_decouple_mode = FLASHLIGHT_SCENARIO_COUPLE;
+
+	flashlight_set_torch_brightness(
+		flashlight_dev_ch1, mt6360_torch_level[level_idx]);
+	mt6360_timeout_ms[MT6360_CHANNEL_CH1] = 0;
+	mt6360_en_ch1 = MT6360_ENABLE_TORCH;
+
+	flashlight_set_torch_brightness(
+		flashlight_dev_ch2, mt6360_torch_level[level_idx]);
+	mt6360_timeout_ms[MT6360_CHANNEL_CH2] = 0;
+	mt6360_en_ch2 = MT6360_ENABLE_TORCH;
+
+	return mt6360_enable() ? -EIO : 0;
+}
+
+static void mt6360_torch_disable_sysfs(void)
+{
+	mt6360_disable(MT6360_CHANNEL_ALL);
+}
+
+/* switch a forgotten torch off */
+#define MT6360_TORCH_SYSFS_TIMEOUT	(10 * 60 * HZ)
+
+static void mt6360_torch_off_work(struct work_struct *work)
+{
+	mutex_lock(&mt6360_torch_sysfs_lock);
+	/* skip if a new write re-armed the timer while we waited */
+	if (!delayed_work_pending(to_delayed_work(work)) &&
+	    mt6360_torch_level_sysfs > 0) {
+		mt6360_torch_disable_sysfs();
+		mt6360_set_driver(0);
+		mt6360_torch_level_sysfs = 0;
+	}
+	mutex_unlock(&mt6360_torch_sysfs_lock);
+}
+static DECLARE_DELAYED_WORK(mt6360_torch_off, mt6360_torch_off_work);
+
+static ssize_t torchbrightness_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t size)
+{
+	int value;
+	int ret = 0;
+
+	if (kstrtoint(buf, 0, &value))
+		return -EINVAL;
+
+	if (value < 0)
+		value = 0;
+	else if (value > MT6360_LEVEL_TORCH)
+		value = MT6360_LEVEL_TORCH;
+
+	mutex_lock(&mt6360_torch_sysfs_lock);
+
+	if (value > 0) {
+		/* take the driver once, or restart an already lit torch */
+		if (mt6360_torch_level_sysfs > 0)
+			mt6360_torch_disable_sysfs();
+		else {
+			ret = mt6360_set_driver(1);
+			/* the use count is taken even if init fails */
+			if (ret)
+				mt6360_set_driver(0);
+		}
+
+		if (!ret) {
+			ret = mt6360_torch_enable_sysfs(value - 1);
+			if (ret) {
+				mt6360_torch_disable_sysfs();
+				mt6360_set_driver(0);
+				value = 0;
+			}
+			mt6360_torch_level_sysfs = value;
+		}
+	} else if (mt6360_torch_level_sysfs > 0) {
+		mt6360_torch_disable_sysfs();
+		mt6360_set_driver(0);
+		mt6360_torch_level_sysfs = 0;
+	}
+
+	if (mt6360_torch_level_sysfs > 0)
+		mod_delayed_work(system_wq, &mt6360_torch_off,
+				 MT6360_TORCH_SYSFS_TIMEOUT);
+	else
+		cancel_delayed_work(&mt6360_torch_off);
+
+	mutex_unlock(&mt6360_torch_sysfs_lock);
+
+	return ret ? ret : size;
+}
+
+static ssize_t torchbrightness_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mt6360_torch_level_sysfs);
+}
+
+static DEVICE_ATTR_RW(torchbrightness);
 
 /******************************************************************************
  * Platform device and driver
@@ -901,6 +1012,10 @@ static int mt6360_probe(struct platform_device *pdev)
 			return -EFAULT;
 	}
 
+	/* create torchbrightness sysfs */
+	if (device_create_file(&pdev->dev, &dev_attr_torchbrightness))
+		pr_info("Failed to create torchbrightness sysfs\n");
+
 	pr_debug("Probe done.\n");
 
 	return 0;
@@ -914,6 +1029,15 @@ static int mt6360_remove(struct platform_device *pdev)
 	pr_debug("Remove start.\n");
 
 	pdev->dev.platform_data = NULL;
+
+	/* remove torchbrightness sysfs */
+	device_remove_file(&pdev->dev, &dev_attr_torchbrightness);
+	cancel_delayed_work_sync(&mt6360_torch_off);
+	if (mt6360_torch_level_sysfs > 0) {
+		mt6360_torch_disable_sysfs();
+		mt6360_set_driver(0);
+		mt6360_torch_level_sysfs = 0;
+	}
 
 	/* unregister flashlight device */
 	if (pdata && pdata->channel_num)
